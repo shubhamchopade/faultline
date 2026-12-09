@@ -145,6 +145,38 @@ func (c *Client) InjectDNS(ctx context.Context, spec DNSFaultSpec) (*InjectResul
 	return &res, nil
 }
 
+func (c *Client) InjectDisk(ctx context.Context, spec DiskFaultSpec) (*InjectResult, error) {
+	var res InjectResult
+	if err := c.Call(ctx, MethodDiskInject, spec, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) InjectCgroup(ctx context.Context, spec CgroupFaultSpec) (*InjectResult, error) {
+	var res InjectResult
+	if err := c.Call(ctx, MethodCgroupInject, spec, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) PcapStart(ctx context.Context, params PcapStartParams) (*PcapResult, error) {
+	var res PcapResult
+	if err := c.Call(ctx, MethodPcapStart, params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) PcapStop(ctx context.Context) (*PcapResult, error) {
+	var res PcapResult
+	if err := c.Call(ctx, MethodPcapStop, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *Client) Reset(ctx context.Context) (*ResetResult, error) {
 	var res ResetResult
 	if err := c.Call(ctx, MethodReset, nil, &res); err != nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -46,6 +47,12 @@ func main() {
 		err = cmdInject(ctx, args)
 	case "dns":
 		err = cmdDNS(ctx, args)
+	case "disk":
+		err = cmdDisk(ctx, args)
+	case "resource":
+		err = cmdResource(ctx, args)
+	case "pcap":
+		err = cmdPcap(ctx, args)
 	case "preset":
 		err = cmdPreset(ctx, args)
 	case "reset":
@@ -83,6 +90,9 @@ Commands:
   status   Show sandbox health, backend capabilities, active faults, and telemetry
   inject   Inject kernel network faults (tc-netem / nftables)
   dns      Inject domain-scoped DNS faults (nxdomain, servfail, delay, timeout, spoof)
+  disk     Inject scoped loopback ext4 ENOSPC disk-full fault
+  resource Apply cgroups v2 CPU, memory, and I/O throttling limits
+  pcap     Start/stop on-demand packet capture and pull .pcap to host
   preset   Apply a built-in realistic chaos profile (or --list to view)
   reset    Atomically clear all injected faults inside the sandbox
   exec     Run a command inside the sandbox (e.g. faultline exec -- ping -c 4 1.1.1.1)
@@ -363,6 +373,147 @@ func cmdDNS(ctx context.Context, args []string) error {
 	return nil
 }
 
+func cmdDisk(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("disk", flag.ExitOnError)
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+	path := fs.String("path", "", "Absolute mount path inside sandbox (e.g. /var/lib/app/data)")
+	sizeMB := fs.Int("size-mb", 64, "Loopback ext4 image size in MB")
+	fill := fs.Float64("fill", 100, "Percentage of loopback disk to fill (default 100 -> ENOSPC)")
+	label := fs.String("label", "", "Optional label for this fault")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return fmt.Errorf("specify --path (e.g. --path /var/lib/app/data)")
+	}
+	b, err := backend.Resolve(ctx, *backendName, *name)
+	if err != nil {
+		return err
+	}
+	client, err := b.Client(ctx, *name)
+	if err != nil {
+		return err
+	}
+	res, err := client.InjectDisk(ctx, protocol.DiskFaultSpec{
+		Path:        *path,
+		SizeMB:      *sizeMB,
+		FillPercent: *fill,
+		Label:       *label,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Injected disk fault %s in %dms: %s\n", res.Fault.ID, res.DurationMs, res.Fault.Summary)
+	return nil
+}
+
+func cmdResource(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("resource", flag.ExitOnError)
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+	target := fs.String("target", "faultline", "Target cgroup v2 relative path")
+	cpu := fs.String("cpu", "", "CPU quota (e.g. '25%' or '25000 100000')")
+	memory := fs.String("memory", "", "Memory max limit (e.g. '128M', '512MiB')")
+	ioMax := fs.String("io", "", "Block I/O limit for io.max (e.g. '8:0 rbps=1048576 wbps=1048576')")
+	label := fs.String("label", "", "Optional label for this fault")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	b, err := backend.Resolve(ctx, *backendName, *name)
+	if err != nil {
+		return err
+	}
+	client, err := b.Client(ctx, *name)
+	if err != nil {
+		return err
+	}
+	res, err := client.InjectCgroup(ctx, protocol.CgroupFaultSpec{
+		Target:    *target,
+		CPUQuota:  *cpu,
+		MemoryMax: *memory,
+		IOMax:     *ioMax,
+		Label:     *label,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Injected cgroup fault %s in %dms: %s\n", res.Fault.ID, res.DurationMs, res.Fault.Summary)
+	return nil
+}
+
+func cmdPcap(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: faultline pcap <start|stop> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "start":
+		fs := flag.NewFlagSet("pcap start", flag.ExitOnError)
+		name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+		backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+		iface := fs.String("iface", "", "Interface to capture on (default: sandbox primary)")
+		filter := fs.String("filter", "", "Optional BPF filter (e.g. 'tcp port 443')")
+		snapLen := fs.Int("snaplen", 262144, "Snapshot length in bytes")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		b, err := backend.Resolve(ctx, *backendName, *name)
+		if err != nil {
+			return err
+		}
+		client, err := b.Client(ctx, *name)
+		if err != nil {
+			return err
+		}
+		res, err := client.PcapStart(ctx, protocol.PcapStartParams{
+			Interface: *iface,
+			Filter:    *filter,
+			SnapLen:   *snapLen,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Started packet capture on %s (%s)\n", res.Interface, res.FilePath)
+		return nil
+
+	case "stop":
+		fs := flag.NewFlagSet("pcap stop", flag.ExitOnError)
+		name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+		backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+		outPath := fs.String("o", "faultline-capture.pcap", "Output .pcap file path on host")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		b, err := backend.Resolve(ctx, *backendName, *name)
+		if err != nil {
+			return err
+		}
+		client, err := b.Client(ctx, *name)
+		if err != nil {
+			return err
+		}
+		res, err := client.PcapStop(ctx)
+		if err != nil {
+			return err
+		}
+		data, err := base64.StdEncoding.DecodeString(res.DataBase64)
+		if err != nil {
+			return fmt.Errorf("decode pcap data: %w", err)
+		}
+		if err := os.WriteFile(*outPath, data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", *outPath, err)
+		}
+		fmt.Printf("Saved %d bytes from %s to %s\n", len(data), res.Interface, *outPath)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown pcap subcommand %q (expected start or stop)", sub)
+	}
+}
+
 func cmdPreset(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("preset", flag.ExitOnError)
 	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
@@ -504,11 +655,24 @@ func (e *sandboxExecutor) InjectDNS(ctx context.Context, spec manifest.DNSSpec) 
 }
 
 func (e *sandboxExecutor) InjectDisk(ctx context.Context, spec manifest.DiskSpec) error {
-	return fmt.Errorf("disk ENOSPC fault injection not yet enabled in agent")
+	_, err := e.client.InjectDisk(ctx, protocol.DiskFaultSpec{
+		Path:        spec.Path,
+		SizeMB:      spec.SizeMB,
+		FillPercent: float64(spec.FillPercent),
+		Label:       "scenario:disk",
+	})
+	return err
 }
 
 func (e *sandboxExecutor) InjectResource(ctx context.Context, spec manifest.ResourceSpec) error {
-	return fmt.Errorf("cgroups v2 resource fault injection not yet enabled in agent")
+	_, err := e.client.InjectCgroup(ctx, protocol.CgroupFaultSpec{
+		Target:    spec.Target,
+		CPUQuota:  spec.CPUQuota,
+		MemoryMax: spec.MemoryMax,
+		IOMax:     spec.IOMax,
+		Label:     "scenario:resource",
+	})
+	return err
 }
 
 func (e *sandboxExecutor) Reset(ctx context.Context) error {

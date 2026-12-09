@@ -178,16 +178,16 @@ scenarios:
 - [x] Implement `tc-netem` + `nftables` (`table inet faultline`) driver with management-traffic exclusion and atomic `reset`.
 - [x] Ship CLI commands: `faultline up`, `faultline status`, `faultline inject`, `faultline preset`, `faultline exec`, `faultline reset`, `faultline down`.
 
-### Phase 2: Universal Backends, Declarative Scenarios, DNS & Disk/Resource Faults
+### Phase 2: Universal Backends, Declarative Scenarios, DNS & Disk/Resource Faults (Complete)
 **Goal:** Make Faultline truly cross-platform (Linux, macOS, Windows, CI) and reproducible for real distributed-systems & edge bug reproduction.
-- [ ] Extract `internal/backend` interface (`Up`, `Down`, `Status`, `Exec`, `DialAgent`) and move Lima into `internal/backend/lima` (supporting both macOS `vz` and Linux `qemu`, `arm64` & `amd64`).
-- [ ] Implement `internal/backend/native` (Linux `ip netns` + `cgroups v2`, zero-VM mode for Linux workstations, WSL2, and CI).
-- [ ] Implement `internal/backend/docker` (Docker/Podman/Colima/OrbStack chaos sandbox container for Windows, macOS, and Linux).
-- [ ] `faultline.yaml` schema parser and timed scenario runner (`faultline run <scenario>`) with live step output and assertion exit codes (CI-friendly).
-- [ ] Embedded DNS fault proxy (`NXDOMAIN`, `SERVFAIL`, delay, timeout, spoof).
-- [ ] Scoped disk-full engine (loopback ext4 mount + ballast file for safe `ENOSPC`).
-- [ ] `cgroups v2` CPU, memory, and I/O throttling driver for container/process targets.
-- [ ] On-demand `.pcap` capture (`faultline pcap start/stop`) pulled straight to the host.
+- [x] Extract `internal/backend` interface (`Up`, `Down`, `Status`, `Exec`, `DialAgent`) and move Lima into `internal/backend/lima` (supporting both macOS `vz` and Linux `qemu`, `arm64` & `amd64`).
+- [x] Implement `internal/backend/native` (Linux `ip netns` + `cgroups v2`, zero-VM mode for Linux workstations, WSL2, and CI).
+- [x] Implement `internal/backend/docker` (Docker/Podman/Colima/OrbStack chaos sandbox container for Windows, macOS, and Linux).
+- [x] `faultline.yaml` schema parser and timed scenario runner (`faultline run <scenario>`) with live step output and assertion exit codes (CI-friendly).
+- [x] Embedded DNS fault proxy (`NXDOMAIN`, `SERVFAIL`, delay, timeout, spoof).
+- [x] Scoped disk-full engine (loopback ext4 mount + ballast file for safe `ENOSPC`).
+- [x] `cgroups v2` CPU, memory, and I/O throttling driver for container/process targets.
+- [x] On-demand `.pcap` capture (`faultline pcap start/stop`) pulled straight to the host.
 
 ### Phase 3: Universal Web Cockpit & TUI (`faultline ui` / `faultline top`)
 **Goal:** Give every developer (Linux, macOS, Windows, and remote SSH users) a fast, zero-Electron visual cockpit embedded directly in the single `faultline` binary and 100% synced with the CLI.

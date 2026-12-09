@@ -9,11 +9,15 @@ const JSONRPCVersion = "2.0"
 
 // RPC Method names.
 const (
-	MethodHealth    = "health"
-	MethodStatus    = "status"
-	MethodNetInject = "net.inject"
-	MethodDNSInject = "dns.inject"
-	MethodReset     = "reset"
+	MethodHealth       = "health"
+	MethodStatus       = "status"
+	MethodNetInject    = "net.inject"
+	MethodDNSInject    = "dns.inject"
+	MethodDiskInject   = "disk.inject"
+	MethodCgroupInject = "cgroup.inject"
+	MethodPcapStart    = "pcap.start"
+	MethodPcapStop     = "pcap.stop"
+	MethodReset        = "reset"
 )
 
 // Request is a JSON-RPC 2.0 request envelope.
@@ -80,14 +84,49 @@ type DNSFaultSpec struct {
 	Label   string   `json:"label,omitempty"`
 }
 
+// DiskFaultSpec describes a scoped loopback ext4 ENOSPC fault.
+type DiskFaultSpec struct {
+	Path        string  `json:"path"`                   // Target mount path (e.g. "/var/lib/app/data")
+	SizeMB      int     `json:"size_mb,omitempty"`      // Loopback ext4 image size in MB (default 64)
+	FillPercent float64 `json:"fill_percent,omitempty"` // 0..100 (default 100 -> ENOSPC)
+	Label       string  `json:"label,omitempty"`
+}
+
+// CgroupFaultSpec describes cgroups v2 CPU/memory/IO throttling limits.
+type CgroupFaultSpec struct {
+	Target    string `json:"target,omitempty"`     // Cgroup relative path (default: "faultline")
+	CPUQuota  string `json:"cpu_quota,omitempty"`  // e.g. "25%" or "25000 100000"
+	MemoryMax string `json:"memory_max,omitempty"` // e.g. "128M", "256MiB"
+	IOMax     string `json:"io_max,omitempty"`     // e.g. "8:0 rbps=1048576 wbps=1048576"
+	Label     string `json:"label,omitempty"`
+}
+
+// PcapStartParams configures an on-demand packet capture inside the sandbox.
+type PcapStartParams struct {
+	Interface string `json:"interface,omitempty"`
+	Filter    string `json:"filter,omitempty"`
+	SnapLen   int    `json:"snap_len,omitempty"`
+}
+
+// PcapResult is returned by pcap.start and pcap.stop.
+type PcapResult struct {
+	Active     bool   `json:"active"`
+	Interface  string `json:"interface,omitempty"`
+	FilePath   string `json:"file_path,omitempty"`
+	Bytes      int64  `json:"bytes,omitempty"`
+	DataBase64 string `json:"data_base64,omitempty"`
+}
+
 // ActiveFault represents a currently applied fault tracked by the agent.
 type ActiveFault struct {
-	ID        string           `json:"id"`
-	Kind      string           `json:"kind"` // "netem", "nft", "dns", "disk", "cgroup"
-	AppliedAt time.Time        `json:"applied_at"`
-	Spec      NetworkFaultSpec `json:"spec,omitempty"`
-	DNSSpec   *DNSFaultSpec    `json:"dns_spec,omitempty"`
-	Summary   string           `json:"summary,omitempty"`
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"` // "netem", "nft", "dns", "disk", "cgroup"
+	AppliedAt  time.Time        `json:"applied_at"`
+	Spec       NetworkFaultSpec `json:"spec,omitempty"`
+	DNSSpec    *DNSFaultSpec    `json:"dns_spec,omitempty"`
+	DiskSpec   *DiskFaultSpec   `json:"disk_spec,omitempty"`
+	CgroupSpec *CgroupFaultSpec `json:"cgroup_spec,omitempty"`
+	Summary    string           `json:"summary,omitempty"`
 }
 
 // InterfaceStats reports basic kernel counters from /proc/net/dev.

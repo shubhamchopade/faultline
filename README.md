@@ -6,9 +6,9 @@ Reproduce packet loss, jitter, asymmetric partitions, DNS failures, disk-full (`
 
 ## Project Status
 
-- **Phase 1 (Core Engine & CLI MVP):** Complete — Lima microVM lifecycle, static Linux `faultline-agent` (`arm64`/`amd64`) over forwarded Unix socket, `tc-netem` + `nftables` (`table inet faultline`) with SSH/management bypass, built-in presets, and atomic `reset`.
-- See [PLAN.md](./PLAN.md) for the full universal architecture and upcoming phases:
-  - **Phase 2:** Pluggable backends (`native` Linux `netns`, `docker`/Podman, `lima` on macOS & Linux), `faultline.yaml` scenarios, DNS proxy, disk `ENOSPC`, `cgroups v2`.
+- **Phase 1 (Core Engine & CLI MVP):** Complete — Lima microVM lifecycle, static Linux `faultline-agent` (`arm64`/`amd64`), `tc-netem` + `nftables` (`table inet faultline`) with SSH/management bypass, built-in presets, and atomic `reset`.
+- **Phase 2 (Universal Backends, Scenarios & Extended Faults):** Complete — Pluggable `internal/backend` (`lima`, `docker`/Podman, `native` Linux `netns`), `--backend auto`, GitHub Actions CI, `faultline.yaml` scenario runner (`faultline run`), embedded DNS fault proxy (`faultline dns`), scoped disk `ENOSPC` (`faultline disk`), `cgroups v2` limits (`faultline resource`), and `.pcap` capture (`faultline pcap start/stop`).
+- See [PLAN.md](./PLAN.md) for upcoming phases:
   - **Phase 3:** Universal embedded Web UI (`faultline ui`) + terminal dashboard (`faultline top`) — single Go binary, works on every OS.
   - **Phase 4:** Multi-node topologies, clock skew, remote SSH backend, and cross-platform releases (GoReleaser, Homebrew, Docker, GitHub Action).
 

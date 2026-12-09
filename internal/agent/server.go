@@ -14,9 +14,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/faultline-dev/faultline/internal/agent/cgroup"
+	"github.com/faultline-dev/faultline/internal/agent/disk"
 	"github.com/faultline-dev/faultline/internal/agent/dns"
 	"github.com/faultline-dev/faultline/internal/agent/netem"
 	"github.com/faultline-dev/faultline/internal/agent/nft"
+	"github.com/faultline-dev/faultline/internal/agent/pcap"
 	"github.com/faultline-dev/faultline/internal/protocol"
 )
 
@@ -26,9 +29,12 @@ type Server struct {
 	version    string
 	startedAt  time.Time
 
-	netemDriver *netem.Driver
-	nftDriver   *nft.Driver
-	dnsProxy    *dns.Proxy
+	netemDriver  *netem.Driver
+	nftDriver    *nft.Driver
+	dnsProxy     *dns.Proxy
+	diskDriver   *disk.Driver
+	cgroupDriver *cgroup.Driver
+	pcapMgr      *pcap.Manager
 
 	mu              sync.Mutex
 	activeFaults    []protocol.ActiveFault
@@ -53,6 +59,9 @@ func NewServer(socketPath, version string) *Server {
 		netemDriver:   netem.NewDriver(nil),
 		nftDriver:     nft.NewDriver(nil),
 		dnsProxy:      dns.NewProxy("", "", true),
+		diskDriver:    disk.NewDriver(nil, ""),
+		cgroupDriver:  cgroup.NewDriver(""),
+		pcapMgr:       pcap.NewManager(""),
 		touchedIfaces: make(map[string]struct{}),
 		defaultIface:  DetectDefaultInterface(ctx),
 		kernelVersion: DetectKernelVersion(ctx),
@@ -92,6 +101,17 @@ func (s *Server) CleanupAll(ctx context.Context) (*protocol.ResetResult, error) 
 	}
 	if s.dnsProxy != nil {
 		s.dnsProxy.Clear()
+	}
+	if s.diskDriver != nil {
+		if _, err := s.diskDriver.Clear(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.cgroupDriver != nil {
+		s.cgroupDriver.Clear()
+	}
+	if s.pcapMgr != nil {
+		s.pcapMgr.Clear()
 	}
 
 	clearedCount := len(s.activeFaults)
@@ -233,6 +253,44 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) protocol.Response {
 			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
 		}
 		return okResp(req.ID, res)
+	case protocol.MethodDiskInject:
+		var spec protocol.DiskFaultSpec
+		if err := json.Unmarshal(req.Params, &spec); err != nil {
+			return errResp(req.ID, protocol.ErrCodeInvalidParams, fmt.Sprintf("invalid params: %v", err))
+		}
+		res, err := s.handleDiskInject(ctx, spec)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
+	case protocol.MethodCgroupInject:
+		var spec protocol.CgroupFaultSpec
+		if err := json.Unmarshal(req.Params, &spec); err != nil {
+			return errResp(req.ID, protocol.ErrCodeInvalidParams, fmt.Sprintf("invalid params: %v", err))
+		}
+		res, err := s.handleCgroupInject(spec)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
+	case protocol.MethodPcapStart:
+		var params protocol.PcapStartParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return errResp(req.ID, protocol.ErrCodeInvalidParams, fmt.Sprintf("invalid params: %v", err))
+			}
+		}
+		res, err := s.pcapMgr.Start(ctx, params, s.defaultIface)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
+	case protocol.MethodPcapStop:
+		res, err := s.pcapMgr.Stop()
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
 	case protocol.MethodReset:
 		res, err := s.CleanupAll(ctx)
 		if err != nil {
@@ -256,7 +314,7 @@ func (s *Server) handleHealth() protocol.HealthResult {
 	if s.hasNFT {
 		caps = append(caps, "nftables")
 	}
-	caps = append(caps, "dns")
+	caps = append(caps, "dns", "disk-enospc", "cgroups-v2", "pcap")
 
 	return protocol.HealthResult{
 		OK:               true,
@@ -390,6 +448,74 @@ func (s *Server) handleDNSInject(ctx context.Context, spec protocol.DNSFaultSpec
 
 	return &protocol.InjectResult{
 		Fault:      fault,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *Server) handleDiskInject(ctx context.Context, spec protocol.DiskFaultSpec) (*protocol.InjectResult, error) {
+	start := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cmds, err := s.diskDriver.Apply(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	specCopy := spec
+	if specCopy.SizeMB <= 0 {
+		specCopy.SizeMB = 64
+	}
+	if specCopy.FillPercent <= 0 {
+		specCopy.FillPercent = 100
+	}
+	fault := protocol.ActiveFault{
+		ID:        fmt.Sprintf("flt-%d", s.faultCounter.Add(1)),
+		Kind:      "disk",
+		AppliedAt: time.Now().UTC(),
+		DiskSpec:  &specCopy,
+		Summary:   fmt.Sprintf("path=%s size=%dMB fill=%g%%", specCopy.Path, specCopy.SizeMB, specCopy.FillPercent),
+	}
+	s.activeFaults = append(s.activeFaults, fault)
+
+	return &protocol.InjectResult{
+		Fault:      fault,
+		Commands:   cmds,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *Server) handleCgroupInject(spec protocol.CgroupFaultSpec) (*protocol.InjectResult, error) {
+	start := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ops, err := s.cgroupDriver.Apply(spec)
+	if err != nil {
+		return nil, err
+	}
+	var parts []string
+	if spec.CPUQuota != "" {
+		parts = append(parts, "cpu="+spec.CPUQuota)
+	}
+	if spec.MemoryMax != "" {
+		parts = append(parts, "mem="+spec.MemoryMax)
+	}
+	if spec.IOMax != "" {
+		parts = append(parts, "io="+spec.IOMax)
+	}
+	specCopy := spec
+	fault := protocol.ActiveFault{
+		ID:         fmt.Sprintf("flt-%d", s.faultCounter.Add(1)),
+		Kind:       "cgroup",
+		AppliedAt:  time.Now().UTC(),
+		CgroupSpec: &specCopy,
+		Summary:    strings.Join(parts, " "),
+	}
+	s.activeFaults = append(s.activeFaults, fault)
+
+	return &protocol.InjectResult{
+		Fault:      fault,
+		Commands:   ops,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
 }
