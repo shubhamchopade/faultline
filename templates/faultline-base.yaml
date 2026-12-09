@@ -1,0 +1,74 @@
+# Faultline Lima microVM base template (macOS Virtualization.framework / vz)
+# Rendered by `faultline up` with instance-specific resources and forwarded socket path.
+minimumLimaVersion: 2.0.0
+
+vmType: "vz"
+
+base:
+  - template:_images/ubuntu-24.04
+
+cpus: {{.CPUs}}
+memory: "{{.Memory}}"
+disk: "{{.Disk}}"
+
+mountType: "virtiofs"
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+portForwards:
+  - guestSocket: "/run/faultline/agent.sock"
+    hostSocket: "{{.HostSocket}}"
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends \
+        iproute2 \
+        nftables \
+        tcpdump \
+        iputils-ping \
+        curl \
+        iperf3 \
+        ca-certificates
+
+      # Ensure sch_netem is available (some cloud kernels split it into linux-modules-extra).
+      if ! modprobe sch_netem 2>/dev/null; then
+        apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+        modprobe sch_netem || true
+      fi
+      modprobe nf_tables || true
+
+      cat >/etc/modules-load.d/faultline.conf <<'EOF'
+      sch_netem
+      nf_tables
+      EOF
+
+      mkdir -p /run/faultline /usr/local/bin
+
+      cat >/etc/systemd/system/faultline-agent.service <<'EOF'
+      [Unit]
+      Description=Faultline In-VM Chaos Agent
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/faultline-agent --socket /run/faultline/agent.sock
+      Restart=always
+      RestartSec=1
+      RuntimeDirectory=faultline
+      RuntimeDirectoryMode=0755
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+
+      systemctl daemon-reload

@@ -1,0 +1,346 @@
+package agent
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/faultline-dev/faultline/internal/agent/netem"
+	"github.com/faultline-dev/faultline/internal/agent/nft"
+	"github.com/faultline-dev/faultline/internal/protocol"
+)
+
+// Server runs the in-VM JSON-RPC 2.0 server over a Unix domain socket.
+type Server struct {
+	socketPath string
+	version    string
+	startedAt  time.Time
+
+	netemDriver *netem.Driver
+	nftDriver   *nft.Driver
+
+	mu              sync.Mutex
+	activeFaults    []protocol.ActiveFault
+	touchedIfaces   map[string]struct{}
+	faultCounter    atomic.Uint64
+	defaultIface    string
+	kernelVersion   string
+	hostname        string
+	hasNetem        bool
+	hasNFT          bool
+}
+
+func NewServer(socketPath, version string) *Server {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	host, _ := os.Hostname()
+	return &Server{
+		socketPath:    socketPath,
+		version:       version,
+		startedAt:     time.Now(),
+		netemDriver:   netem.NewDriver(nil),
+		nftDriver:     nft.NewDriver(nil),
+		touchedIfaces: make(map[string]struct{}),
+		defaultIface:  DetectDefaultInterface(ctx),
+		kernelVersion: DetectKernelVersion(ctx),
+		hostname:      host,
+		hasNetem:      CheckNetemAvailable(ctx),
+		hasNFT:        CheckNFTAvailable(ctx),
+	}
+}
+
+// CleanupAll resets all Faultline-owned kernel state (called on startup and shutdown).
+func (s *Server) CleanupAll(ctx context.Context) (*protocol.ResetResult, error) {
+	start := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ifacesToClear := make(map[string]struct{})
+	if s.defaultIface != "" {
+		ifacesToClear[s.defaultIface] = struct{}{}
+	}
+	for iface := range s.touchedIfaces {
+		ifacesToClear[iface] = struct{}{}
+	}
+
+	var clearedIfaces []string
+	var firstErr error
+	for iface := range ifacesToClear {
+		if err := s.netemDriver.Clear(ctx, iface); err != nil && firstErr == nil {
+			firstErr = err
+		} else {
+			clearedIfaces = append(clearedIfaces, iface)
+		}
+	}
+
+	nftCleared, err := s.nftDriver.Clear(ctx)
+	if err != nil && firstErr == nil {
+		firstErr = err
+	}
+
+	clearedCount := len(s.activeFaults)
+	s.activeFaults = nil
+	s.touchedIfaces = make(map[string]struct{})
+
+	return &protocol.ResetResult{
+		ClearedFaults: clearedCount,
+		Interfaces:    clearedIfaces,
+		NFTCleared:    nftCleared,
+		DurationMs:    time.Since(start).Milliseconds(),
+	}, firstErr
+}
+
+// Serve listens on the Unix domain socket until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context) error {
+	// Clean any stale rules left from a previous crash before serving.
+	if _, err := s.CleanupAll(ctx); err != nil {
+		log.Printf("warning: startup cleanup encountered error: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	_ = os.Remove(s.socketPath)
+
+	ln, err := net.Listen("unix", s.socketPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", s.socketPath, err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+	}()
+
+	// Allow Lima's non-root guestagent to connect and forward the socket to macOS.
+	if err := os.Chmod(s.socketPath, 0o666); err != nil {
+		log.Printf("warning: chmod socket %s: %v", s.socketPath, err)
+	}
+
+	log.Printf("faultline-agent %s listening on %s (iface=%s kernel=%s netem=%v nft=%v)",
+		s.version, s.socketPath, s.defaultIface, s.kernelVersion, s.hasNetem, s.hasNFT)
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			log.Printf("accept error: %v", err)
+			continue
+		}
+		go s.handleConn(ctx, conn)
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.CleanupAll(cleanupCtx); err != nil {
+		log.Printf("warning: shutdown cleanup error: %v", err)
+	}
+	return nil
+}
+
+func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		resp := s.dispatch(ctx, line)
+		out, err := json.Marshal(resp)
+		if err != nil {
+			log.Printf("marshal response error: %v", err)
+			return
+		}
+		out = append(out, '\n')
+		if _, err := conn.Write(out); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) dispatch(ctx context.Context, raw []byte) protocol.Response {
+	var req protocol.Request
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errResp(0, protocol.ErrCodeParse, fmt.Sprintf("invalid JSON: %v", err))
+	}
+
+	switch req.Method {
+	case protocol.MethodHealth:
+		return okResp(req.ID, s.handleHealth())
+	case protocol.MethodStatus:
+		return okResp(req.ID, s.handleStatus())
+	case protocol.MethodNetInject:
+		var spec protocol.NetworkFaultSpec
+		if err := json.Unmarshal(req.Params, &spec); err != nil {
+			return errResp(req.ID, protocol.ErrCodeInvalidParams, fmt.Sprintf("invalid params: %v", err))
+		}
+		res, err := s.handleNetInject(ctx, spec)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
+	case protocol.MethodReset:
+		res, err := s.CleanupAll(ctx)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
+	default:
+		return errResp(req.ID, protocol.ErrCodeMethodNotFound, fmt.Sprintf("unknown method %q", req.Method))
+	}
+}
+
+func (s *Server) handleHealth() protocol.HealthResult {
+	s.mu.Lock()
+	count := len(s.activeFaults)
+	s.mu.Unlock()
+
+	var caps []string
+	if s.hasNetem {
+		caps = append(caps, "tc-netem")
+	}
+	if s.hasNFT {
+		caps = append(caps, "nftables")
+	}
+
+	return protocol.HealthResult{
+		OK:               true,
+		Version:          s.version,
+		Hostname:         s.hostname,
+		Kernel:           s.kernelVersion,
+		DefaultInterface: s.defaultIface,
+		HasNetem:         s.hasNetem,
+		HasNFT:           s.hasNFT,
+		ActiveFaults:     count,
+		Capabilities:     caps,
+	}
+}
+
+func (s *Server) handleStatus() protocol.StatusResult {
+	s.mu.Lock()
+	faults := make([]protocol.ActiveFault, len(s.activeFaults))
+	copy(faults, s.activeFaults)
+	s.mu.Unlock()
+
+	return protocol.StatusResult{
+		Version:          s.version,
+		Hostname:         s.hostname,
+		Kernel:           s.kernelVersion,
+		UptimeSeconds:    int64(time.Since(s.startedAt).Seconds()),
+		DefaultInterface: s.defaultIface,
+		HasNetem:         s.hasNetem,
+		HasNFT:           s.hasNFT,
+		ActiveFaults:     faults,
+		Interfaces:       ReadInterfaceStats(s.defaultIface),
+	}
+}
+
+func (s *Server) handleNetInject(ctx context.Context, spec protocol.NetworkFaultSpec) (*protocol.InjectResult, error) {
+	start := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if spec.Interface == "" {
+		spec.Interface = s.defaultIface
+	}
+
+	isNFT := nft.IsNFTAction(spec)
+	isNetem := netem.HasNetemParams(spec)
+	if !isNFT && !isNetem {
+		return nil, fmt.Errorf("specify at least one fault parameter (latency, loss, corrupt, duplicate, reorder, bandwidth, or action=blackhole|reset)")
+	}
+
+	var executedCmds []string
+	kind := "netem"
+
+	if isNetem {
+		cmds, err := s.netemDriver.Apply(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		executedCmds = append(executedCmds, cmds...)
+		s.touchedIfaces[spec.Interface] = struct{}{}
+	}
+
+	if isNFT {
+		kind = "nft"
+		// Collect existing nft faults + new spec so rules compose atomically.
+		var nftSpecs []protocol.NetworkFaultSpec
+		for _, f := range s.activeFaults {
+			if f.Kind == "nft" {
+				nftSpecs = append(nftSpecs, f.Spec)
+			}
+		}
+		nftSpecs = append(nftSpecs, spec)
+		ruleset, err := s.nftDriver.Apply(ctx, nftSpecs)
+		if err != nil {
+			return nil, err
+		}
+		executedCmds = append(executedCmds, "nft -f - <<EOF\n"+ruleset+"EOF")
+	}
+
+	fault := protocol.ActiveFault{
+		ID:        fmt.Sprintf("flt-%d", s.faultCounter.Add(1)),
+		Kind:      kind,
+		AppliedAt: time.Now().UTC(),
+		Spec:      spec,
+	}
+
+	// Replace any existing netem fault on the same interface since tc root qdisc is replaced.
+	if kind == "netem" {
+		filtered := s.activeFaults[:0]
+		for _, existing := range s.activeFaults {
+			if existing.Kind == "netem" && existing.Spec.Interface == spec.Interface {
+				continue
+			}
+			filtered = append(filtered, existing)
+		}
+		s.activeFaults = filtered
+	}
+	s.activeFaults = append(s.activeFaults, fault)
+
+	return &protocol.InjectResult{
+		Fault:      fault,
+		Commands:   executedCmds,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func okResp(id uint64, result any) protocol.Response {
+	b, _ := json.Marshal(result)
+	return protocol.Response{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      id,
+		Result:  b,
+	}
+}
+
+func errResp(id uint64, code int, msg string) protocol.Response {
+	return protocol.Response{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      id,
+		Error: &protocol.RPCError{
+			Code:    code,
+			Message: msg,
+		},
+	}
+}
