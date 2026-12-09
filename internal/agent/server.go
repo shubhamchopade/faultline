@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/faultline-dev/faultline/internal/agent/dns"
 	"github.com/faultline-dev/faultline/internal/agent/netem"
 	"github.com/faultline-dev/faultline/internal/agent/nft"
 	"github.com/faultline-dev/faultline/internal/protocol"
@@ -27,6 +28,7 @@ type Server struct {
 
 	netemDriver *netem.Driver
 	nftDriver   *nft.Driver
+	dnsProxy    *dns.Proxy
 
 	mu              sync.Mutex
 	activeFaults    []protocol.ActiveFault
@@ -50,6 +52,7 @@ func NewServer(socketPath, version string) *Server {
 		startedAt:     time.Now(),
 		netemDriver:   netem.NewDriver(nil),
 		nftDriver:     nft.NewDriver(nil),
+		dnsProxy:      dns.NewProxy("", "", true),
 		touchedIfaces: make(map[string]struct{}),
 		defaultIface:  DetectDefaultInterface(ctx),
 		kernelVersion: DetectKernelVersion(ctx),
@@ -86,6 +89,9 @@ func (s *Server) CleanupAll(ctx context.Context) (*protocol.ResetResult, error) 
 	nftCleared, err := s.nftDriver.Clear(ctx)
 	if err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if s.dnsProxy != nil {
+		s.dnsProxy.Clear()
 	}
 
 	clearedCount := len(s.activeFaults)
@@ -217,6 +223,16 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) protocol.Response {
 			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
 		}
 		return okResp(req.ID, res)
+	case protocol.MethodDNSInject:
+		var spec protocol.DNSFaultSpec
+		if err := json.Unmarshal(req.Params, &spec); err != nil {
+			return errResp(req.ID, protocol.ErrCodeInvalidParams, fmt.Sprintf("invalid params: %v", err))
+		}
+		res, err := s.handleDNSInject(ctx, spec)
+		if err != nil {
+			return errResp(req.ID, protocol.ErrCodeInternal, err.Error())
+		}
+		return okResp(req.ID, res)
 	case protocol.MethodReset:
 		res, err := s.CleanupAll(ctx)
 		if err != nil {
@@ -240,6 +256,7 @@ func (s *Server) handleHealth() protocol.HealthResult {
 	if s.hasNFT {
 		caps = append(caps, "nftables")
 	}
+	caps = append(caps, "dns")
 
 	return protocol.HealthResult{
 		OK:               true,
@@ -340,6 +357,39 @@ func (s *Server) handleNetInject(ctx context.Context, spec protocol.NetworkFault
 	return &protocol.InjectResult{
 		Fault:      fault,
 		Commands:   executedCmds,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (s *Server) handleDNSInject(ctx context.Context, spec protocol.DNSFaultSpec) (*protocol.InjectResult, error) {
+	start := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.dnsProxy.Apply(ctx, spec); err != nil {
+		return nil, err
+	}
+
+	summary := fmt.Sprintf("match=%s action=%s", strings.Join(spec.Match, ","), spec.Action)
+	if spec.Delay != "" {
+		summary += " delay=" + spec.Delay
+	}
+	if spec.SpoofIP != "" {
+		summary += " spoof=" + spec.SpoofIP
+	}
+
+	specCopy := spec
+	fault := protocol.ActiveFault{
+		ID:        fmt.Sprintf("flt-%d", s.faultCounter.Add(1)),
+		Kind:      "dns",
+		AppliedAt: time.Now().UTC(),
+		DNSSpec:   &specCopy,
+		Summary:   summary,
+	}
+	s.activeFaults = append(s.activeFaults, fault)
+
+	return &protocol.InjectResult{
+		Fault:      fault,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
 }

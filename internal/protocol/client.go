@@ -137,6 +137,14 @@ func (c *Client) InjectNetwork(ctx context.Context, spec NetworkFaultSpec) (*Inj
 	return &res, nil
 }
 
+func (c *Client) InjectDNS(ctx context.Context, spec DNSFaultSpec) (*InjectResult, error) {
+	var res InjectResult
+	if err := c.Call(ctx, MethodDNSInject, spec, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *Client) Reset(ctx context.Context) (*ResetResult, error) {
 	var res ResetResult
 	if err := c.Call(ctx, MethodReset, nil, &res); err != nil {

@@ -44,6 +44,8 @@ func main() {
 		err = cmdStatus(ctx, args)
 	case "inject":
 		err = cmdInject(ctx, args)
+	case "dns":
+		err = cmdDNS(ctx, args)
 	case "preset":
 		err = cmdPreset(ctx, args)
 	case "reset":
@@ -80,6 +82,7 @@ Commands:
   up       Create/boot an isolated chaos sandbox and start faultline-agent
   status   Show sandbox health, backend capabilities, active faults, and telemetry
   inject   Inject kernel network faults (tc-netem / nftables)
+  dns      Inject domain-scoped DNS faults (nxdomain, servfail, delay, timeout, spoof)
   preset   Apply a built-in realistic chaos profile (or --list to view)
   reset    Atomically clear all injected faults inside the sandbox
   exec     Run a command inside the sandbox (e.g. faultline exec -- ping -c 4 1.1.1.1)
@@ -233,10 +236,22 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Println("  (none — sandbox is clean)")
 	} else {
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "  ID\tKIND\tIFACE\tSUMMARY\tLABEL")
+		fmt.Fprintln(tw, "  ID\tKIND\tTARGET\tSUMMARY\tLABEL")
 		for _, f := range st.ActiveFaults {
+			target := f.Spec.Interface
+			if target == "" {
+				target = "-"
+			}
+			summary := f.Summary
+			if summary == "" {
+				summary = summarizeSpec(f.Spec)
+			}
+			label := f.Spec.Label
+			if label == "" && f.DNSSpec != nil {
+				label = f.DNSSpec.Label
+			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n",
-				f.ID, f.Kind, f.Spec.Interface, summarizeSpec(f.Spec), f.Spec.Label)
+				f.ID, f.Kind, target, summary, label)
 		}
 		_ = tw.Flush()
 	}
@@ -301,6 +316,51 @@ func cmdInject(ctx context.Context, args []string) error {
 	}
 
 	return applyFault(ctx, *backendName, *name, spec, *verbose)
+}
+
+func cmdDNS(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("dns", flag.ExitOnError)
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+	match := fs.String("match", "", "Comma-separated domain globs (e.g. '*.stripe.com,db.internal')")
+	action := fs.String("action", "servfail", "DNS fault action: nxdomain, servfail, delay, timeout, spoof")
+	delay := fs.String("delay", "", "Artificial DNS delay for action=delay (e.g. 2000ms)")
+	spoofIP := fs.String("spoof-ip", "", "Spoofed IP address for action=spoof (e.g. 127.0.0.1)")
+	label := fs.String("label", "", "Optional label for this fault")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var patterns []string
+	for _, p := range strings.Split(*match, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			patterns = append(patterns, p)
+		}
+	}
+	if len(patterns) == 0 {
+		return fmt.Errorf("specify --match with one or more domain globs (e.g. --match '*.api.example.com')")
+	}
+
+	b, err := backend.Resolve(ctx, *backendName, *name)
+	if err != nil {
+		return err
+	}
+	client, err := b.Client(ctx, *name)
+	if err != nil {
+		return err
+	}
+	res, err := client.InjectDNS(ctx, protocol.DNSFaultSpec{
+		Match:   patterns,
+		Action:  *action,
+		Delay:   *delay,
+		SpoofIP: *spoofIP,
+		Label:   *label,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Injected DNS fault %s in %dms: %s\n", res.Fault.ID, res.DurationMs, res.Fault.Summary)
+	return nil
 }
 
 func cmdPreset(ctx context.Context, args []string) error {
@@ -433,7 +493,14 @@ func (e *sandboxExecutor) InjectNetwork(ctx context.Context, spec protocol.Netwo
 }
 
 func (e *sandboxExecutor) InjectDNS(ctx context.Context, spec manifest.DNSSpec) error {
-	return fmt.Errorf("DNS fault injection not yet enabled in agent")
+	_, err := e.client.InjectDNS(ctx, protocol.DNSFaultSpec{
+		Match:   spec.Match,
+		Action:  spec.Action,
+		Delay:   spec.Delay,
+		SpoofIP: spec.SpoofIP,
+		Label:   "scenario:dns",
+	})
+	return err
 }
 
 func (e *sandboxExecutor) InjectDisk(ctx context.Context, spec manifest.DiskSpec) error {

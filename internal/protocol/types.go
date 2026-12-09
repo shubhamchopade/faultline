@@ -12,6 +12,7 @@ const (
 	MethodHealth    = "health"
 	MethodStatus    = "status"
 	MethodNetInject = "net.inject"
+	MethodDNSInject = "dns.inject"
 	MethodReset     = "reset"
 )
 
@@ -70,12 +71,23 @@ type NetworkFaultSpec struct {
 	Label           string  `json:"label,omitempty"`            // Human label, e.g. "preset:subway-tunnel"
 }
 
+// DNSFaultSpec describes an intercepting DNS fault rule inside the sandbox.
+type DNSFaultSpec struct {
+	Match   []string `json:"match"`              // Domain globs, e.g. ["*.stripe.com", "db.internal"]
+	Action  string   `json:"action"`             // "nxdomain", "servfail", "delay", "timeout", "spoof"
+	Delay   string   `json:"delay,omitempty"`    // Artificial resolution delay (e.g. "2000ms")
+	SpoofIP string   `json:"spoof_ip,omitempty"` // IPv4/IPv6 address for action="spoof"
+	Label   string   `json:"label,omitempty"`
+}
+
 // ActiveFault represents a currently applied fault tracked by the agent.
 type ActiveFault struct {
 	ID        string           `json:"id"`
-	Kind      string           `json:"kind"` // "netem", "nft"
+	Kind      string           `json:"kind"` // "netem", "nft", "dns", "disk", "cgroup"
 	AppliedAt time.Time        `json:"applied_at"`
-	Spec      NetworkFaultSpec `json:"spec"`
+	Spec      NetworkFaultSpec `json:"spec,omitempty"`
+	DNSSpec   *DNSFaultSpec    `json:"dns_spec,omitempty"`
+	Summary   string           `json:"summary,omitempty"`
 }
 
 // InterfaceStats reports basic kernel counters from /proc/net/dev.
