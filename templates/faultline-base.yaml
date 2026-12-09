@@ -1,8 +1,8 @@
-# Faultline Lima microVM base template (macOS Virtualization.framework / vz)
+# Faultline Lima microVM base template (macOS vz / Linux qemu)
 # Rendered by `faultline up` with instance-specific resources and forwarded socket path.
 minimumLimaVersion: 2.0.0
 
-vmType: "vz"
+vmType: "{{.VMType}}"
 
 base:
   - template:_images/ubuntu-24.04
@@ -11,7 +11,7 @@ cpus: {{.CPUs}}
 memory: "{{.Memory}}"
 disk: "{{.Disk}}"
 
-mountType: "virtiofs"
+mountType: "{{.MountType}}"
 mounts: []
 
 containerd:

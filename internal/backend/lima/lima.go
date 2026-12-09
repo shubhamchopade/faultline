@@ -13,20 +13,19 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/faultline-dev/faultline/internal/backend"
 	"github.com/faultline-dev/faultline/internal/protocol"
 )
 
 const (
-	DefaultSandboxName = "default"
-	InstancePrefix     = "faultline-"
+	BackendName    = "lima"
+	InstancePrefix = "faultline-"
 )
 
-// SandboxConfig configures a Faultline Lima microVM.
-type SandboxConfig struct {
-	Name   string
-	CPUs   int
-	Memory string
-	Disk   string
+func init() {
+	backend.Register(BackendName, func() (backend.Backend, error) {
+		return NewManager()
+	})
 }
 
 // InstanceInfo is a subset of `limactl list --json` output.
@@ -40,25 +39,49 @@ type InstanceInfo struct {
 	Disk   int64  `json:"disk"`
 }
 
-// Manager wraps limactl to manage Faultline sandbox microVMs.
+// Manager wraps limactl to manage Faultline sandbox microVMs on macOS (vz) and Linux (qemu).
 type Manager struct {
-	StateDir string // Defaults to ~/.faultline
+	StateDir string
 }
 
 func NewManager() (*Manager, error) {
-	home, err := os.UserHomeDir()
+	stateDir, err := backend.StateDir()
 	if err != nil {
-		return nil, fmt.Errorf("resolve home dir: %w", err)
+		return nil, err
 	}
-	return &Manager{
-		StateDir: filepath.Join(home, ".faultline"),
-	}, nil
+	return &Manager{StateDir: stateDir}, nil
+}
+
+func (m *Manager) Name() string {
+	return BackendName
+}
+
+func (m *Manager) Capabilities() backend.Capabilities {
+	return backend.Capabilities{
+		Netem:      true,
+		NFTables:   true,
+		DNS:        true,
+		DiskENOSPC: true,
+		CgroupsV2:  true,
+		Pcap:       true,
+		ClockSkew:  true,
+	}
+}
+
+func (m *Manager) Available(ctx context.Context) error {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return fmt.Errorf("lima backend requires macOS or Linux (current OS: %s)", runtime.GOOS)
+	}
+	if _, err := exec.LookPath("limactl"); err != nil {
+		return fmt.Errorf("limactl not found in PATH — install Lima (`brew install lima` on macOS or see https://lima-vm.io)")
+	}
+	return nil
 }
 
 // LimaInstanceName maps a sandbox name (e.g. "default") to its Lima instance name ("faultline-default").
 func LimaInstanceName(sandbox string) string {
 	if sandbox == "" {
-		sandbox = DefaultSandboxName
+		sandbox = backend.DefaultSandboxName
 	}
 	if strings.HasPrefix(sandbox, InstancePrefix) {
 		return sandbox
@@ -69,22 +92,14 @@ func LimaInstanceName(sandbox string) string {
 // SandboxDir returns ~/.faultline/sandboxes/<sandbox>.
 func (m *Manager) SandboxDir(sandbox string) string {
 	if sandbox == "" {
-		sandbox = DefaultSandboxName
+		sandbox = backend.DefaultSandboxName
 	}
 	return filepath.Join(m.StateDir, "sandboxes", sandbox)
 }
 
-// HostSocketPath returns the forwarded Unix socket path on macOS.
+// HostSocketPath returns the forwarded Unix socket path on the host.
 func (m *Manager) HostSocketPath(sandbox string) string {
 	return filepath.Join(m.SandboxDir(sandbox), "agent.sock")
-}
-
-// CheckLima verifies limactl is installed.
-func (m *Manager) CheckLima(ctx context.Context) error {
-	if _, err := exec.LookPath("limactl"); err != nil {
-		return fmt.Errorf("limactl not found in PATH — install Lima with `brew install lima`")
-	}
-	return nil
 }
 
 // GetInstance returns the Lima instance info if it exists, or nil if not found.
@@ -93,14 +108,12 @@ func (m *Manager) GetInstance(ctx context.Context, sandbox string) (*InstanceInf
 	cmd := exec.CommandContext(ctx, "limactl", "list", "--json", target)
 	out, err := cmd.Output()
 	if err != nil {
-		// limactl returns non-zero if instance doesn't exist.
 		return nil, nil
 	}
 	trimmed := strings.TrimSpace(string(out))
 	if trimmed == "" {
 		return nil, nil
 	}
-	// limactl list --json outputs newline-delimited JSON objects.
 	for _, line := range strings.Split(trimmed, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -114,39 +127,50 @@ func (m *Manager) GetInstance(ctx context.Context, sandbox string) (*InstanceInf
 	return nil, nil
 }
 
-// FindAgentBinary locates the cross-compiled Linux faultline-agent binary.
-func FindAgentBinary(explicitPath string) (string, error) {
-	if explicitPath != "" {
-		if _, err := os.Stat(explicitPath); err != nil {
-			return "", fmt.Errorf("agent binary not found at %s: %w", explicitPath, err)
-		}
-		return explicitPath, nil
+// Info reports sandbox lifecycle status for the Backend interface.
+func (m *Manager) Info(ctx context.Context, sandbox string) (*backend.SandboxInfo, error) {
+	if sandbox == "" {
+		sandbox = backend.DefaultSandboxName
 	}
+	inst, err := m.GetInstance(ctx, sandbox)
+	if err != nil {
+		return nil, err
+	}
+	info := &backend.SandboxInfo{
+		Name:         sandbox,
+		Backend:      BackendName,
+		InstanceName: LimaInstanceName(sandbox),
+		Status:       "NotCreated",
+		Endpoint:     m.HostSocketPath(sandbox),
+		Capabilities: m.Capabilities(),
+	}
+	if inst != nil {
+		info.Status = inst.Status
+	}
+	return info, nil
+}
 
-	arch := runtime.GOARCH
-	if arch != "arm64" && arch != "amd64" {
-		arch = "arm64"
-	}
-	binName := fmt.Sprintf("faultline-agent-linux-%s", arch)
+// Client returns a JSON-RPC client connected to the forwarded Lima agent socket.
+func (m *Manager) Client(ctx context.Context, sandbox string) (*protocol.Client, error) {
+	return protocol.NewClient(m.HostSocketPath(sandbox)), nil
+}
 
-	var candidates []string
-	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
-		candidates = append(candidates, filepath.Join(exeDir, binName))
+// TemplateParams returns OS-appropriate Lima VM and mount settings.
+func TemplateParams(goos string, cfg backend.SandboxConfig, hostSocket string) map[string]any {
+	vmType := "qemu"
+	mountType := "9p"
+	if goos == "darwin" {
+		vmType = "vz"
+		mountType = "virtiofs"
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(cwd, "bin", binName))
+	return map[string]any{
+		"VMType":     vmType,
+		"MountType":  mountType,
+		"CPUs":       cfg.CPUs,
+		"Memory":     cfg.Memory,
+		"Disk":       cfg.Disk,
+		"HostSocket": hostSocket,
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, filepath.Join(home, ".faultline", "bin", binName))
-	}
-
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("could not locate %s (build it with `make agent` or pass --agent-bin)", binName)
 }
 
 // FindTemplate locates templates/faultline-base.yaml.
@@ -177,12 +201,12 @@ func FindTemplate(explicitPath string) (string, error) {
 }
 
 // Up boots (or creates + boots) the sandbox microVM, deploys faultline-agent, and waits for health.
-func (m *Manager) Up(ctx context.Context, cfg SandboxConfig, templatePath, agentBinPath string) (*protocol.HealthResult, error) {
-	if err := m.CheckLima(ctx); err != nil {
+func (m *Manager) Up(ctx context.Context, cfg backend.SandboxConfig) (*protocol.HealthResult, error) {
+	if err := m.Available(ctx); err != nil {
 		return nil, err
 	}
 	if cfg.Name == "" {
-		cfg.Name = DefaultSandboxName
+		cfg.Name = backend.DefaultSandboxName
 	}
 	if cfg.CPUs <= 0 {
 		cfg.CPUs = 2
@@ -194,7 +218,7 @@ func (m *Manager) Up(ctx context.Context, cfg SandboxConfig, templatePath, agent
 		cfg.Disk = "10GiB"
 	}
 
-	agentBin, err := FindAgentBinary(agentBinPath)
+	agentBin, err := backend.FindAgentBinary(cfg.AgentBinPath, runtime.GOARCH)
 	if err != nil {
 		return nil, err
 	}
@@ -212,22 +236,18 @@ func (m *Manager) Up(ctx context.Context, cfg SandboxConfig, templatePath, agent
 	}
 
 	if existing == nil {
-		tmplFile, err := FindTemplate(templatePath)
+		tmplFile, err := FindTemplate(cfg.TemplatePath)
 		if err != nil {
 			return nil, err
 		}
 		renderedPath := filepath.Join(sandboxDir, "lima.yaml")
-		if err := renderTemplate(tmplFile, renderedPath, map[string]any{
-			"CPUs":       cfg.CPUs,
-			"Memory":     cfg.Memory,
-			"Disk":       cfg.Disk,
-			"HostSocket": hostSocket,
-		}); err != nil {
+		params := TemplateParams(runtime.GOOS, cfg, hostSocket)
+		if err := renderTemplate(tmplFile, renderedPath, params); err != nil {
 			return nil, err
 		}
 
-		fmt.Printf("Creating and booting Lima microVM %q (vz, %d CPUs, %s RAM, %s disk)...\n",
-			instanceName, cfg.CPUs, cfg.Memory, cfg.Disk)
+		fmt.Printf("Creating and booting Lima microVM %q (%s, %d CPUs, %s RAM, %s disk)...\n",
+			instanceName, params["VMType"], cfg.CPUs, cfg.Memory, cfg.Disk)
 		if err := runStreaming(ctx, "limactl", "start", "--tty=false", "--name="+instanceName, renderedPath); err != nil {
 			return nil, fmt.Errorf("limactl start failed: %w", err)
 		}
@@ -240,20 +260,22 @@ func (m *Manager) Up(ctx context.Context, cfg SandboxConfig, templatePath, agent
 		fmt.Printf("Lima microVM %q is already running.\n", instanceName)
 	}
 
-	// Deploy latest faultline-agent binary into the microVM and start its systemd service.
 	fmt.Printf("Deploying faultline-agent (%s) into %q...\n", filepath.Base(agentBin), instanceName)
 	if err := m.deployAgent(ctx, instanceName, agentBin); err != nil {
 		return nil, err
 	}
 
-	// Wait for forwarded Unix socket to come up and respond to health RPC.
+	if err := backend.SaveMeta(backend.SandboxMeta{
+		Name:     cfg.Name,
+		Backend:  BackendName,
+		Endpoint: hostSocket,
+	}); err != nil {
+		return nil, fmt.Errorf("save sandbox metadata: %w", err)
+	}
+
 	fmt.Printf("Waiting for faultline-agent socket at %s...\n", hostSocket)
 	client := protocol.NewClient(hostSocket)
-	health, err := waitForAgent(ctx, client, 20*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	return health, nil
+	return backend.WaitForAgent(ctx, client, 20*time.Second)
 }
 
 func (m *Manager) deployAgent(ctx context.Context, instanceName, agentBin string) error {
@@ -275,26 +297,9 @@ sudo systemctl restart faultline-agent
 	return nil
 }
 
-func waitForAgent(ctx context.Context, client *protocol.Client, timeout time.Duration) (*protocol.HealthResult, error) {
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		h, err := client.Health(ctx)
-		if err == nil && h.OK {
-			return h, nil
-		}
-		lastErr = err
-		time.Sleep(350 * time.Millisecond)
-	}
-	return nil, fmt.Errorf("timed out waiting for faultline-agent health: %w", lastErr)
-}
-
 // Down stops (and optionally deletes) the sandbox microVM.
 func (m *Manager) Down(ctx context.Context, sandbox string, destroy bool) error {
-	if err := m.CheckLima(ctx); err != nil {
+	if err := m.Available(ctx); err != nil {
 		return err
 	}
 	instanceName := LimaInstanceName(sandbox)
@@ -304,11 +309,13 @@ func (m *Manager) Down(ctx context.Context, sandbox string, destroy bool) error 
 	}
 	if existing == nil {
 		fmt.Printf("Sandbox %q does not exist.\n", instanceName)
+		if destroy {
+			_ = os.RemoveAll(m.SandboxDir(sandbox))
+		}
 		return nil
 	}
 
 	if existing.Status == "Running" {
-		// Best-effort atomic reset before shutting down.
 		client := protocol.NewClient(m.HostSocketPath(sandbox))
 		_, _ = client.Reset(ctx)
 
@@ -330,7 +337,7 @@ func (m *Manager) Down(ctx context.Context, sandbox string, destroy bool) error 
 
 // Exec runs a command inside the sandbox microVM, streaming stdin/stdout/stderr.
 func (m *Manager) Exec(ctx context.Context, sandbox string, args []string) error {
-	if err := m.CheckLima(ctx); err != nil {
+	if err := m.Available(ctx); err != nil {
 		return err
 	}
 	instanceName := LimaInstanceName(sandbox)

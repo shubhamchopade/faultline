@@ -10,27 +10,53 @@ import (
 	"time"
 )
 
-// Client talks JSON-RPC 2.0 to faultline-agent over a Unix domain socket.
+// DialFunc opens a transport connection to faultline-agent.
+type DialFunc func(ctx context.Context) (net.Conn, error)
+
+// Client talks JSON-RPC 2.0 to faultline-agent over a Unix domain socket or TCP/custom transport.
 type Client struct {
-	socketPath string
-	timeout    time.Duration
-	nextID     atomic.Uint64
+	label   string
+	dial    DialFunc
+	timeout time.Duration
+	nextID  atomic.Uint64
 }
 
 // NewClient creates a UDS JSON-RPC client for the given socket path.
 func NewClient(socketPath string) *Client {
+	return NewClientFromAddr("unix", socketPath)
+}
+
+// NewClientFromAddr creates a JSON-RPC client for any Go net.Dialer network/address (e.g. "unix" or "tcp").
+func NewClientFromAddr(network, address string) *Client {
 	return &Client{
-		socketPath: socketPath,
-		timeout:    15 * time.Second,
+		label:   fmt.Sprintf("%s://%s", network, address),
+		timeout: 15 * time.Second,
+		dial: func(ctx context.Context) (net.Conn, error) {
+			dialer := &net.Dialer{Timeout: 15 * time.Second}
+			return dialer.DialContext(ctx, network, address)
+		},
 	}
+}
+
+// NewClientWithDialer creates a JSON-RPC client using a custom dial function.
+func NewClientWithDialer(label string, dial DialFunc) *Client {
+	return &Client{
+		label:   label,
+		dial:    dial,
+		timeout: 15 * time.Second,
+	}
+}
+
+// Endpoint returns a human-readable description of the agent transport endpoint.
+func (c *Client) Endpoint() string {
+	return c.label
 }
 
 // Call sends a single JSON-RPC request and decodes the result into out (if non-nil).
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
-	dialer := &net.Dialer{Timeout: c.timeout}
-	conn, err := dialer.DialContext(ctx, "unix", c.socketPath)
+	conn, err := c.dial(ctx)
 	if err != nil {
-		return fmt.Errorf("connect to faultline-agent at %s: %w", c.socketPath, err)
+		return fmt.Errorf("connect to faultline-agent at %s: %w", c.label, err)
 	}
 	defer conn.Close()
 

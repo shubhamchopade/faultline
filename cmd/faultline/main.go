@@ -11,12 +11,13 @@ import (
 	"syscall"
 	"text/tabwriter"
 
-	"github.com/faultline-dev/faultline/internal/lima"
+	"github.com/faultline-dev/faultline/internal/backend"
+	_ "github.com/faultline-dev/faultline/internal/backend/lima"
 	"github.com/faultline-dev/faultline/internal/presets"
 	"github.com/faultline-dev/faultline/internal/protocol"
 )
 
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -65,133 +66,165 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`Faultline — Mac Network Chaos & MicroVM Sandbox
+	fmt.Printf(`Faultline — Universal Local & CI Chaos Engineering Sandbox
 
 Usage:
   faultline <command> [flags]
 
 Commands:
-  up       Create/boot the Lima Linux microVM and start faultline-agent
-  status   Show sandbox health, active faults, and interface telemetry
+  up       Create/boot an isolated chaos sandbox and start faultline-agent
+  status   Show sandbox health, backend capabilities, active faults, and telemetry
   inject   Inject kernel network faults (tc-netem / nftables)
   preset   Apply a built-in realistic chaos profile (or --list to view)
   reset    Atomically clear all injected faults inside the sandbox
-  exec     Run a command inside the sandbox VM (e.g. faultline exec -- ping -c 4 1.1.1.1)
-  down     Stop (or --destroy) the sandbox microVM
+  exec     Run a command inside the sandbox (e.g. faultline exec -- ping -c 4 1.1.1.1)
+  down     Stop (or --destroy) the sandbox
   version  Print version info
 
-Run "faultline <command> --help" for command-specific flags.`)
+Backends (--backend):
+  auto     Auto-detect best backend for this OS (registered: %s)
+
+Run "faultline <command> --help" for command-specific flags.
+`, strings.Join(backend.RegisteredNames(), ", "))
 }
 
 func cmdUp(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
 	cpus := fs.Int("cpus", 2, "Number of vCPUs")
 	memory := fs.String("memory", "2GiB", "Memory allocation (e.g. 2GiB)")
 	disk := fs.String("disk", "10GiB", "Disk size (e.g. 10GiB)")
-	tmpl := fs.String("template", "", "Path to Lima YAML template")
+	tmpl := fs.String("template", "", "Path to Lima YAML template (lima backend)")
 	agentBin := fs.String("agent-bin", "", "Path to Linux faultline-agent binary")
+	image := fs.String("image", "", "Container image override (docker backend)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	mgr, err := lima.NewManager()
+	b, err := backend.Resolve(ctx, *backendName, *name)
 	if err != nil {
 		return err
 	}
 
-	health, err := mgr.Up(ctx, lima.SandboxConfig{
-		Name:   *name,
-		CPUs:   *cpus,
-		Memory: *memory,
-		Disk:   *disk,
-	}, *tmpl, *agentBin)
+	health, err := b.Up(ctx, backend.SandboxConfig{
+		Name:         *name,
+		CPUs:         *cpus,
+		Memory:       *memory,
+		Disk:         *disk,
+		TemplatePath: *tmpl,
+		AgentBinPath: *agentBin,
+		Image:        *image,
+	})
 	if err != nil {
 		return err
+	}
+
+	info, _ := b.Info(ctx, *name)
+	endpoint := ""
+	if info != nil {
+		endpoint = info.Endpoint
 	}
 
 	fmt.Printf("\nSandbox %q is ready!\n", *name)
+	fmt.Printf("  Backend:      %s\n", b.Name())
 	fmt.Printf("  Agent:        %s (kernel %s)\n", health.Version, health.Kernel)
 	fmt.Printf("  Interface:    %s\n", health.DefaultInterface)
-	fmt.Printf("  Capabilities: %s\n", strings.Join(health.Capabilities, ", "))
-	fmt.Printf("  Socket:       %s\n", mgr.HostSocketPath(*name))
+	fmt.Printf("  Capabilities: %s\n", strings.Join(b.Capabilities().List(), ", "))
+	if endpoint != "" {
+		fmt.Printf("  Endpoint:     %s\n", endpoint)
+	}
 	if !health.HasNetem {
-		fmt.Println("  WARNING: sch_netem is not available in this VM kernel!")
+		fmt.Println("  WARNING: sch_netem is not available in this sandbox kernel!")
 	}
 	if !health.HasNFT {
-		fmt.Println("  WARNING: nftables is not available in this VM kernel!")
+		fmt.Println("  WARNING: nftables is not available in this sandbox kernel!")
 	}
 	return nil
 }
 
 func cmdDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
-	destroy := fs.Bool("destroy", false, "Delete the Lima microVM and sandbox state completely")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+	destroy := fs.Bool("destroy", false, "Delete the sandbox and state completely")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	mgr, err := lima.NewManager()
+	b, err := backend.Resolve(ctx, *backendName, *name)
 	if err != nil {
 		return err
 	}
-	if err := mgr.Down(ctx, *name, *destroy); err != nil {
+	if err := b.Down(ctx, *name, *destroy); err != nil {
 		return err
 	}
 	if *destroy {
-		fmt.Printf("Sandbox %q destroyed.\n", *name)
+		_ = backend.RemoveMeta(*name)
+		fmt.Printf("Sandbox %q (%s) destroyed.\n", *name, b.Name())
 	} else {
-		fmt.Printf("Sandbox %q stopped.\n", *name)
+		fmt.Printf("Sandbox %q (%s) stopped.\n", *name, b.Name())
 	}
 	return nil
 }
 
 func cmdStatus(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
 	asJSON := fs.Bool("json", false, "Output status as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	mgr, err := lima.NewManager()
+	b, err := backend.Resolve(ctx, *backendName, *name)
 	if err != nil {
 		return err
 	}
 
-	inst, err := mgr.GetInstance(ctx, *name)
+	info, err := b.Info(ctx, *name)
 	if err != nil {
 		return err
 	}
-	if inst == nil {
-		fmt.Printf("Sandbox %q: Not created (run `faultline up`)\n", *name)
+	if info == nil || info.Status == "NotCreated" {
+		fmt.Printf("Sandbox %q (backend=%s): Not created (run `faultline up`)\n", *name, b.Name())
 		return nil
 	}
-	if inst.Status != "Running" {
-		fmt.Printf("Sandbox %q (%s): %s\n", *name, inst.Name, inst.Status)
+	if info.Status != "Running" {
+		fmt.Printf("Sandbox %q (%s, backend=%s): %s\n", *name, info.InstanceName, info.Backend, info.Status)
 		return nil
 	}
 
-	client := protocol.NewClient(mgr.HostSocketPath(*name))
+	client, err := b.Client(ctx, *name)
+	if err != nil {
+		return err
+	}
 	st, err := client.Status(ctx)
 	if err != nil {
 		return err
 	}
 
 	if *asJSON {
+		out := struct {
+			Sandbox *backend.SandboxInfo   `json:"sandbox"`
+			Agent   *protocol.StatusResult `json:"agent"`
+		}{
+			Sandbox: info,
+			Agent:   st,
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(st)
+		return enc.Encode(out)
 	}
 
-	fmt.Printf("Sandbox:      %s (%s — Running)\n", *name, inst.Name)
+	fmt.Printf("Sandbox:      %s (%s — Running)\n", *name, info.InstanceName)
+	fmt.Printf("Backend:      %s | Capabilities: %s\n", info.Backend, strings.Join(info.Capabilities.List(), ", "))
 	fmt.Printf("Agent:        %s | Kernel: %s | Uptime: %ds\n", st.Version, st.Kernel, st.UptimeSeconds)
-	fmt.Printf("Default Iface:%s | netem=%v | nft=%v\n", " "+st.DefaultInterface, st.HasNetem, st.HasNFT)
+	fmt.Printf("Default Iface: %s | netem=%v | nft=%v\n", st.DefaultInterface, st.HasNetem, st.HasNFT)
 
 	fmt.Println("\nActive Faults:")
 	if len(st.ActiveFaults) == 0 {
-		fmt.Println("  (none — network is clean)")
+		fmt.Println("  (none — sandbox is clean)")
 	} else {
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "  ID\tKIND\tIFACE\tSUMMARY\tLABEL")
@@ -219,8 +252,9 @@ func cmdStatus(ctx context.Context, args []string) error {
 
 func cmdInject(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("inject", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
-	iface := fs.String("iface", "", "Target interface inside VM (default: auto-detected primary)")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
+	iface := fs.String("iface", "", "Target interface inside sandbox (default: auto-detected primary)")
 	latency := fs.String("latency", "", "Fixed delay (e.g. 200ms)")
 	jitter := fs.String("jitter", "", "Delay jitter (e.g. 50ms)")
 	dist := fs.String("distribution", "", "Jitter distribution: normal, pareto, paretonormal")
@@ -260,19 +294,19 @@ func cmdInject(ctx context.Context, args []string) error {
 		Label:           *label,
 	}
 
-	return applyFault(ctx, *name, spec, *verbose)
+	return applyFault(ctx, *backendName, *name, spec, *verbose)
 }
 
 func cmdPreset(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("preset", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
 	list := fs.Bool("list", false, "List built-in presets")
 	iface := fs.String("iface", "", "Override target interface")
 	targetCIDR := fs.String("target-cidr", "", "Scope preset to destination IP/CIDR")
 	targetPort := fs.Int("target-port", 0, "Scope preset to destination port")
 	verbose := fs.Bool("verbose", false, "Print executed kernel tc/nft commands")
 
-	// Allow positional preset name before flags (e.g. `faultline preset blackhole --target-cidr 1.1.1.1/32`).
 	var presetName string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		presetName = args[0]
@@ -309,15 +343,18 @@ func cmdPreset(ctx context.Context, args []string) error {
 	if *targetPort > 0 {
 		spec.TargetPort = *targetPort
 	}
-	return applyFault(ctx, *name, spec, *verbose)
+	return applyFault(ctx, *backendName, *name, spec, *verbose)
 }
 
-func applyFault(ctx context.Context, sandbox string, spec protocol.NetworkFaultSpec, verbose bool) error {
-	mgr, err := lima.NewManager()
+func applyFault(ctx context.Context, backendName, sandbox string, spec protocol.NetworkFaultSpec, verbose bool) error {
+	b, err := backend.Resolve(ctx, backendName, sandbox)
 	if err != nil {
 		return err
 	}
-	client := protocol.NewClient(mgr.HostSocketPath(sandbox))
+	client, err := b.Client(ctx, sandbox)
+	if err != nil {
+		return err
+	}
 	res, err := client.InjectNetwork(ctx, spec)
 	if err != nil {
 		return err
@@ -336,41 +373,46 @@ func applyFault(ctx context.Context, sandbox string, spec protocol.NetworkFaultS
 
 func cmdReset(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("reset", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	mgr, err := lima.NewManager()
+	b, err := backend.Resolve(ctx, *backendName, *name)
 	if err != nil {
 		return err
 	}
-	client := protocol.NewClient(mgr.HostSocketPath(*name))
+	client, err := b.Client(ctx, *name)
+	if err != nil {
+		return err
+	}
 	res, err := client.Reset(ctx)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("Reset sandbox %q in %dms (cleared %d fault(s), interfaces=%v, nft_cleared=%v)\n",
-		*name, res.DurationMs, res.ClearedFaults, res.Interfaces, res.NFTCleared)
+	fmt.Printf("Reset sandbox %q (%s) in %dms (cleared %d fault(s), interfaces=%v, nft_cleared=%v)\n",
+		*name, b.Name(), res.DurationMs, res.ClearedFaults, res.Interfaces, res.NFTCleared)
 	return nil
 }
 
 func cmdExec(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("exec", flag.ExitOnError)
-	name := fs.String("name", lima.DefaultSandboxName, "Sandbox name")
+	name := fs.String("name", backend.DefaultSandboxName, "Sandbox name")
+	backendName := fs.String("backend", backend.BackendAuto, "Sandbox backend: auto, native, docker, lima")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return fmt.Errorf("usage: faultline exec [--name <sandbox>] -- <command...>")
+		return fmt.Errorf("usage: faultline exec [--name <sandbox>] [--backend <backend>] -- <command...>")
 	}
-	mgr, err := lima.NewManager()
+	b, err := backend.Resolve(ctx, *backendName, *name)
 	if err != nil {
 		return err
 	}
-	return mgr.Exec(ctx, *name, cmdArgs)
+	return b.Exec(ctx, *name, cmdArgs)
 }
 
 func summarizeSpec(s protocol.NetworkFaultSpec) string {
