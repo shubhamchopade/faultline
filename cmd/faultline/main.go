@@ -15,6 +15,7 @@ import (
 	_ "github.com/faultline-dev/faultline/internal/backend/docker"
 	_ "github.com/faultline-dev/faultline/internal/backend/lima"
 	_ "github.com/faultline-dev/faultline/internal/backend/native"
+	"github.com/faultline-dev/faultline/internal/manifest"
 	"github.com/faultline-dev/faultline/internal/presets"
 	"github.com/faultline-dev/faultline/internal/protocol"
 )
@@ -49,6 +50,8 @@ func main() {
 		err = cmdReset(ctx, args)
 	case "exec":
 		err = cmdExec(ctx, args)
+	case "run":
+		err = cmdRun(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Printf("faultline %s\n", version)
 		return
@@ -80,6 +83,7 @@ Commands:
   preset   Apply a built-in realistic chaos profile (or --list to view)
   reset    Atomically clear all injected faults inside the sandbox
   exec     Run a command inside the sandbox (e.g. faultline exec -- ping -c 4 1.1.1.1)
+  run      Execute a declarative chaos scenario from faultline.yaml
   down     Stop (or --destroy) the sandbox
   version  Print version info
 
@@ -415,6 +419,120 @@ func cmdExec(ctx context.Context, args []string) error {
 		return err
 	}
 	return b.Exec(ctx, *name, cmdArgs)
+}
+
+type sandboxExecutor struct {
+	backend backend.Backend
+	sandbox string
+	client  *protocol.Client
+}
+
+func (e *sandboxExecutor) InjectNetwork(ctx context.Context, spec protocol.NetworkFaultSpec) error {
+	_, err := e.client.InjectNetwork(ctx, spec)
+	return err
+}
+
+func (e *sandboxExecutor) InjectDNS(ctx context.Context, spec manifest.DNSSpec) error {
+	return fmt.Errorf("DNS fault injection not yet enabled in agent")
+}
+
+func (e *sandboxExecutor) InjectDisk(ctx context.Context, spec manifest.DiskSpec) error {
+	return fmt.Errorf("disk ENOSPC fault injection not yet enabled in agent")
+}
+
+func (e *sandboxExecutor) InjectResource(ctx context.Context, spec manifest.ResourceSpec) error {
+	return fmt.Errorf("cgroups v2 resource fault injection not yet enabled in agent")
+}
+
+func (e *sandboxExecutor) Reset(ctx context.Context) error {
+	_, err := e.client.Reset(ctx)
+	return err
+}
+
+func (e *sandboxExecutor) Exec(ctx context.Context, args []string) error {
+	return e.backend.Exec(ctx, e.sandbox, args)
+}
+
+func cmdRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	file := fs.String("file", "faultline.yaml", "Path to faultline.yaml manifest")
+	fileShort := fs.String("f", "", "Shorthand for --file")
+	name := fs.String("name", "", "Sandbox name (defaults to manifest name or 'default')")
+	backendName := fs.String("backend", "", "Sandbox backend override (defaults to manifest or auto)")
+	dryRun := fs.Bool("dry-run", false, "Print scenario timeline without injecting faults")
+	list := fs.Bool("list", false, "List scenarios defined in the manifest")
+
+	var scenarioName string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		scenarioName = args[0]
+		args = args[1:]
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if scenarioName == "" && fs.NArg() > 0 {
+		scenarioName = fs.Arg(0)
+	}
+
+	manifestPath := *file
+	if *fileShort != "" {
+		manifestPath = *fileShort
+	}
+
+	m, err := manifest.Load(manifestPath)
+	if err != nil {
+		return err
+	}
+
+	if *list || scenarioName == "" {
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "SCENARIO\tSTEPS\tDESCRIPTION")
+		for _, n := range m.ScenarioNames() {
+			sc := m.Scenarios[n]
+			fmt.Fprintf(tw, "%s\t%d\t%s\n", n, len(sc.Steps), sc.Description)
+		}
+		_ = tw.Flush()
+		return nil
+	}
+
+	sandboxName := *name
+	if sandboxName == "" {
+		sandboxName = m.Name
+	}
+	if sandboxName == "" {
+		sandboxName = backend.DefaultSandboxName
+	}
+
+	bName := *backendName
+	if bName == "" {
+		bName = m.Sandbox.Backend
+	}
+	if bName == "" {
+		bName = backend.BackendAuto
+	}
+
+	var execImpl manifest.Executor
+	if !*dryRun {
+		b, err := backend.Resolve(ctx, bName, sandboxName)
+		if err != nil {
+			return err
+		}
+		client, err := b.Client(ctx, sandboxName)
+		if err != nil {
+			return err
+		}
+		execImpl = &sandboxExecutor{
+			backend: b,
+			sandbox: sandboxName,
+			client:  client,
+		}
+	}
+
+	_, err = manifest.RunScenario(ctx, m, scenarioName, execImpl, manifest.RunOptions{
+		DryRun: *dryRun,
+		Out:    os.Stdout,
+	})
+	return err
 }
 
 func summarizeSpec(s protocol.NetworkFaultSpec) string {

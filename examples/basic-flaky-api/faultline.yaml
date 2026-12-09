@@ -1,0 +1,37 @@
+version: 1
+name: basic-flaky-api
+
+sandbox:
+  backend: auto
+  cpus: 2
+  memory: 2GiB
+  disk: 10GiB
+
+presets:
+  degraded-mobile:
+    description: "Simulated congested mobile network"
+    network:
+      latency: 220ms
+      jitter: 70ms
+      distribution: normal
+      loss: 10%
+      bandwidth: 512kbps
+  dns-flap:
+    description: "Fail DNS for external APIs"
+    dns:
+      match: ["*.api.example.com"]
+      action: servfail
+
+scenarios:
+  flaky-recovery:
+    description: "Degrade link for 10s, reset, and verify connectivity recovers"
+    steps:
+      - at: 0s
+        apply: preset:degraded-mobile
+      - at: 5s
+        apply: preset:subway-tunnel
+      - at: 10s
+        reset: all
+      - at: 12s
+        assert:
+          command: ["ping", "-c", "2", "1.1.1.1"]
