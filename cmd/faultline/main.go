@@ -14,6 +14,7 @@ import (
 	"github.com/faultline-dev/faultline/internal/backend"
 	_ "github.com/faultline-dev/faultline/internal/backend/docker"
 	_ "github.com/faultline-dev/faultline/internal/backend/lima"
+	_ "github.com/faultline-dev/faultline/internal/backend/native"
 	"github.com/faultline-dev/faultline/internal/presets"
 	"github.com/faultline-dev/faultline/internal/protocol"
 )
