@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,34 +100,52 @@ func (s *Server) CleanupAll(ctx context.Context) (*protocol.ResetResult, error) 
 	}, firstErr
 }
 
-// Serve listens on the Unix domain socket until ctx is cancelled.
+// ParseListenAddr parses "tcp://host:port", "unix:///path", or a bare socket path.
+func ParseListenAddr(raw string) (network, address string) {
+	if strings.HasPrefix(raw, "tcp://") {
+		return "tcp", strings.TrimPrefix(raw, "tcp://")
+	}
+	if strings.HasPrefix(raw, "unix://") {
+		return "unix", strings.TrimPrefix(raw, "unix://")
+	}
+	return "unix", raw
+}
+
+// Serve listens on the configured Unix domain socket or TCP address until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context) error {
 	// Clean any stale rules left from a previous crash before serving.
 	if _, err := s.CleanupAll(ctx); err != nil {
 		log.Printf("warning: startup cleanup encountered error: %v", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
-		return fmt.Errorf("create socket dir: %w", err)
+	network, address := ParseListenAddr(s.socketPath)
+	if network == "unix" {
+		if err := os.MkdirAll(filepath.Dir(address), 0o755); err != nil {
+			return fmt.Errorf("create socket dir: %w", err)
+		}
+		_ = os.Remove(address)
 	}
-	_ = os.Remove(s.socketPath)
 
-	ln, err := net.Listen("unix", s.socketPath)
+	ln, err := net.Listen(network, address)
 	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", s.socketPath, err)
+		return fmt.Errorf("listen %s %s: %w", network, address, err)
 	}
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(s.socketPath)
+		if network == "unix" {
+			_ = os.Remove(address)
+		}
 	}()
 
-	// Allow Lima's non-root guestagent to connect and forward the socket to macOS.
-	if err := os.Chmod(s.socketPath, 0o666); err != nil {
-		log.Printf("warning: chmod socket %s: %v", s.socketPath, err)
+	if network == "unix" {
+		// Allow Lima's non-root guestagent to connect and forward the socket to the host.
+		if err := os.Chmod(address, 0o666); err != nil {
+			log.Printf("warning: chmod socket %s: %v", address, err)
+		}
 	}
 
-	log.Printf("faultline-agent %s listening on %s (iface=%s kernel=%s netem=%v nft=%v)",
-		s.version, s.socketPath, s.defaultIface, s.kernelVersion, s.hasNetem, s.hasNFT)
+	log.Printf("faultline-agent %s listening on %s://%s (iface=%s kernel=%s netem=%v nft=%v)",
+		s.version, network, ln.Addr().String(), s.defaultIface, s.kernelVersion, s.hasNetem, s.hasNFT)
 
 	go func() {
 		<-ctx.Done()

@@ -12,6 +12,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/faultline-dev/faultline/internal/backend"
+	_ "github.com/faultline-dev/faultline/internal/backend/docker"
 	_ "github.com/faultline-dev/faultline/internal/backend/lima"
 	"github.com/faultline-dev/faultline/internal/presets"
 	"github.com/faultline-dev/faultline/internal/protocol"
